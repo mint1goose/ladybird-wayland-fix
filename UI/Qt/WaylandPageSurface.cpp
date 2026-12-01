@@ -26,11 +26,23 @@
 // NB: The generated listener functions cast the const away from the listeners they pass to libwayland.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wcast-qual"
+#include <fractional-scale-v1-client-protocol.h>
 #include <linux-dmabuf-v1-client-protocol.h>
 #include <viewporter-client-protocol.h>
 #pragma GCC diagnostic pop
 
 namespace Ladybird {
+
+// NB: On Wayland, only QT_SCALE_FACTOR makes Qt scale windows on top of the compositor.
+static double qt_scale_factor()
+{
+    static double const factor = [] {
+        bool ok = false;
+        auto factor = qEnvironmentVariable("QT_SCALE_FACTOR").toDouble(&ok);
+        return ok && factor > 0 ? factor : 1.0;
+    }();
+    return factor;
+}
 
 // NB: The page is opaque. Telling the compositor so lets it skip what is behind the page, or scan the frame out.
 static u32 opaque_drm_format(u32 drm_format)
@@ -60,8 +72,9 @@ OwnPtr<WaylandPageSurface> WaylandPageSurface::create()
             .viewporter = registry->bind<wp_viewporter>(wp_viewporter_interface, 1),
             .dmabuf = registry->bind<zwp_linux_dmabuf_v1>(zwp_linux_dmabuf_v1_interface, 3),
             .shm = registry->bind<wl_shm>(wl_shm_interface, 1),
+            .fractional_scale_manager = registry->bind<wp_fractional_scale_manager_v1>(wp_fractional_scale_manager_v1_interface, 1),
         };
-        for (void* proxy : { static_cast<void*>(globals.subcompositor), static_cast<void*>(globals.viewporter), static_cast<void*>(globals.dmabuf), static_cast<void*>(globals.shm) }) {
+        for (void* proxy : { static_cast<void*>(globals.subcompositor), static_cast<void*>(globals.viewporter), static_cast<void*>(globals.dmabuf), static_cast<void*>(globals.shm), static_cast<void*>(globals.fractional_scale_manager) }) {
             if (proxy)
                 WaylandRegistry::move_to_qt_queue(proxy);
         }
@@ -83,6 +96,15 @@ WaylandPageSurface::WaylandPageSurface(Globals globals)
     m_overlay_surface = wl_compositor_create_surface(m_globals.compositor);
     m_overlay_viewport = wp_viewporter_get_viewport(m_globals.viewporter, m_overlay_surface);
 
+    // NB: Qt has the browser window's wp_fractional_scale_v1, and a surface can have only one.
+    if (m_globals.fractional_scale_manager) {
+        m_fractional_scale = wp_fractional_scale_manager_v1_get_fractional_scale(m_globals.fractional_scale_manager, m_surface);
+        static wp_fractional_scale_v1_listener const fractional_scale_listener {
+            .preferred_scale = preferred_scale_changed,
+        };
+        wp_fractional_scale_v1_add_listener(m_fractional_scale, &fractional_scale_listener, this);
+    }
+
     // NB: Input goes to the browser window underneath, where Qt delivers it to the view.
     auto* empty_region = wl_compositor_create_region(m_globals.compositor);
     wl_surface_set_input_region(m_surface, empty_region);
@@ -94,6 +116,7 @@ WaylandPageSurface::~WaylandPageSurface()
 {
     on_backing_store_released = nullptr;
     on_ready_to_present = nullptr;
+    on_surface_scale_changed = nullptr;
     destroy_subsurface();
 
     for (auto& buffer : m_buffers) {
@@ -112,7 +135,30 @@ WaylandPageSurface::~WaylandPageSurface()
     wp_viewport_destroy(m_overlay_viewport);
     wl_surface_destroy(m_overlay_surface);
     wp_viewport_destroy(m_viewport);
+    if (m_fractional_scale)
+        wp_fractional_scale_v1_destroy(m_fractional_scale);
     wl_surface_destroy(m_surface);
+}
+
+void WaylandPageSurface::preferred_scale_changed(void* data, wp_fractional_scale_v1*, u32 scale)
+{
+    auto& surface = *static_cast<WaylandPageSurface*>(data);
+    if (scale == 0)
+        return;
+    auto preferred_scale = scale / 120.0;
+    if (surface.m_preferred_scale == preferred_scale)
+        return;
+    surface.m_preferred_scale = preferred_scale;
+    if (auto& callback = surface.on_surface_scale_changed)
+        callback();
+}
+
+double WaylandPageSurface::device_pixels_per_surface_unit(QWindow const& parent) const
+{
+    if (m_preferred_scale.has_value())
+        return *m_preferred_scale;
+    // NB: Until the compositor says, Qt's device pixel ratio is its scale times QT_SCALE_FACTOR.
+    return parent.devicePixelRatio() / qt_scale_factor();
 }
 
 bool WaylandPageSurface::eventFilter(QObject* watched, QEvent* event)
@@ -302,6 +348,7 @@ void WaylandPageSurface::destroy_buffer(Buffer& buffer)
 void WaylandPageSurface::retire_buffers(Function<Function<void()>(HeldBackingStore const&)> make_release_callback)
 {
     on_ready_to_present = nullptr;
+    on_surface_scale_changed = nullptr;
     hide();
     for (size_t i = m_buffers.size(); i-- > 0;) {
         if (!m_buffers[i]->is_held_by_compositor)
@@ -479,9 +526,9 @@ void WaylandPageSurface::set_synchronized(bool synchronized)
         wl_subsurface_set_desync(m_subsurface);
 }
 
-bool WaylandPageSurface::show_overlay(QWindow& parent, QImage const& image, QPoint position)
+bool WaylandPageSurface::show_overlay(QWindow& parent, QImage const& image, QPoint position, QSize destination)
 {
-    if (image.isNull() || !ensure_subsurface(parent))
+    if (image.isNull() || destination.isEmpty() || !ensure_subsurface(parent))
         return false;
 
     // NB: Wayland's ARGB8888 is Qt's premultiplied ARGB32 on a little-endian machine.
@@ -508,9 +555,8 @@ bool WaylandPageSurface::show_overlay(QWindow& parent, QImage const& image, QPoi
     wl_buffer_add_listener(buffer, &buffer_listener, this);
     m_overlay_buffers.append(buffer);
 
-    auto logical_size = image.deviceIndependentSize().toSize();
     wl_subsurface_set_position(m_overlay_subsurface, position.x(), position.y());
-    wp_viewport_set_destination(m_overlay_viewport, logical_size.width(), logical_size.height());
+    wp_viewport_set_destination(m_overlay_viewport, destination.width(), destination.height());
     wl_surface_attach(m_overlay_surface, buffer, 0, 0);
     wl_surface_damage_buffer(m_overlay_surface, 0, 0, INT32_MAX, INT32_MAX);
     wl_surface_commit(m_overlay_surface);

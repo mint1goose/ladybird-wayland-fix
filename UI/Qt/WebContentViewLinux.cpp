@@ -1336,6 +1336,9 @@ bool WebContentView::create_page_surface()
     m_page_surface->on_ready_to_present = [this] {
         schedule_vulkan_window_update();
     };
+    m_page_surface->on_surface_scale_changed = [this] {
+        update_page_surface(PageSurfaceContent::Unchanged);
+    };
     return true;
 }
 
@@ -1412,16 +1415,15 @@ void WebContentView::update_page_surface(PageSurfaceContent content)
         target = source;
     }
 
-    auto to_logical = [&](int device_pixels) { return max(1, qRound(device_pixels / device_pixel_ratio())); };
-    auto view_position = position_in_surface_of(*parent, QPoint { 0, 0 });
+    auto target_in_surface = rect_in_surface_of(*parent, target);
     WaylandPageSurface::Frame frame {
         .shared_image_buffer = *paintable->shared_image_buffer,
         .dmabuf = *dmabuf,
         .page_id = paintable->page_id,
         .bitmap_id = paintable->bitmap_id,
         .source = source,
-        .position = view_position + QPoint { qRound(target.x() / device_pixel_ratio()), qRound(target.y() / device_pixel_ratio()) },
-        .destination = { to_logical(target.width()), to_logical(target.height()) },
+        .position = target_in_surface.topLeft(),
+        .destination = target_in_surface.size(),
         .has_new_content = content == PageSurfaceContent::MayHaveChanged,
     };
 
@@ -1469,16 +1471,31 @@ QRect WebContentView::rect_shown_in_window() const
     return shown;
 }
 
-QPoint WebContentView::position_in_surface_of(QWindow const& parent, QPoint position) const
+// A rect in device pixels of the view, in the coordinates of the browser window's surface.
+QRect WebContentView::rect_in_surface_of(QWindow const& parent, QRectF device_rect) const
 {
+    // NB: The surface's coordinates leave out QT_SCALE_FACTOR, which Qt's logical coordinates include.
     auto frame_margins = parent.frameMargins();
-    return mapTo(window(), position) + QPoint { frame_margins.left(), frame_margins.top() };
+    auto view_origin = QPointF(mapTo(window(), QPoint { 0, 0 }) + QPoint { frame_margins.left(), frame_margins.top() }) * device_pixel_ratio();
+    auto device_pixels_per_unit = m_page_surface->device_pixels_per_surface_unit(parent);
+
+    // NB: Rounding the edges rather than the size leaves no gap at the far edges for a fractional scale.
+    auto to_surface = [&](qreal device_pixels) { return qRound(device_pixels / device_pixels_per_unit); };
+    auto rect = device_rect.translated(view_origin);
+    auto left = to_surface(rect.left());
+    auto top = to_surface(rect.top());
+    auto right = to_surface(rect.right());
+    auto bottom = to_surface(rect.bottom());
+    return { left, top, max(1, right - left), max(1, bottom - top) };
 }
 
 bool WebContentView::show_image_over_page(QImage const& image, QPoint position)
 {
     auto* parent = window()->windowHandle();
-    if (!m_page_surface || !parent || !m_page_surface->show_overlay(*parent, image, position_in_surface_of(*parent, position)))
+    if (!m_page_surface || !parent)
+        return false;
+    auto in_surface = rect_in_surface_of(*parent, QRectF { QPointF(position) * device_pixel_ratio(), QSizeF(image.size()) });
+    if (!m_page_surface->show_overlay(*parent, image, in_surface.topLeft(), in_surface.size()))
         return false;
     // NB: The overlay changes on screen when the browser window commits next, so have Qt repaint a pixel of it.
     update(0, 0, 1, 1);
