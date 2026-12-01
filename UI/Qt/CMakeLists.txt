@@ -113,7 +113,7 @@ if (LINUX AND NOT ANDROID)
         # https://github.com/wayland-mirror/wayland-protocols/blob/1.41/staging/xdg-activation/xdg-activation-v1.xml
         set(wayland_protocols xdg-activation-v1)
         if (USE_VULKAN_DMABUF_IMAGES)
-            list(APPEND wayland_protocols linux-dmabuf-v1 viewporter)
+            list(APPEND wayland_protocols linux-dmabuf-v1 viewporter fractional-scale-v1)
         endif()
 
         foreach(protocol IN LISTS wayland_protocols)

@@ -31,6 +31,8 @@ struct wl_shm;
 struct wl_subcompositor;
 struct wl_subsurface;
 struct wl_surface;
+struct wp_fractional_scale_manager_v1;
+struct wp_fractional_scale_v1;
 struct wp_viewport;
 struct wp_viewporter;
 struct zwp_linux_buffer_params_v1;
@@ -57,7 +59,7 @@ public:
         i32 bitmap_id { -1 };
         // The part of the dma-buf to show, in its pixels.
         QRect source;
-        // Where to show it, in the logical coordinates of the window's surface.
+        // Where to show it, in the coordinates of the window's surface.
         QPoint position;
         QSize destination;
         // Whether the backing store may hold different pixels than when it was last presented.
@@ -95,10 +97,13 @@ public:
     // Whether the compositor may still read the buffer that shows this backing store.
     bool holds_backing_store(u64 page_id, i32 bitmap_id) const;
 
-    // An image over the page, such as the address of a hovered link, at a position in the logical coordinates of the
+    // An image over the page, such as the address of a hovered link, at a position and size in the coordinates of the
     // window's surface. It changes on screen together with the parent's next commit. False if the window has no surface.
-    bool show_overlay(QWindow& parent, QImage const&, QPoint position);
+    bool show_overlay(QWindow& parent, QImage const&, QPoint position, QSize destination);
     void hide_overlay();
+
+    // The compositor's scale for the window, which leaves out QT_SCALE_FACTOR.
+    double device_pixels_per_surface_unit(QWindow const& parent) const;
 
     struct HeldBackingStore {
         u64 page_id;
@@ -111,6 +116,7 @@ public:
 
     Function<void(u64 page_id, i32 bitmap_id)> on_backing_store_released;
     Function<void()> on_ready_to_present;
+    Function<void()> on_surface_scale_changed;
 
 private:
     struct Globals {
@@ -119,6 +125,8 @@ private:
         wp_viewporter* viewporter { nullptr };
         zwp_linux_dmabuf_v1* dmabuf { nullptr };
         wl_shm* shm { nullptr };
+        // Null if the compositor lacks it.
+        wp_fractional_scale_manager_v1* fractional_scale_manager { nullptr };
     };
 
     enum class BufferState {
@@ -163,10 +171,13 @@ private:
     static void buffer_failed(void*, zwp_linux_buffer_params_v1*);
     static void buffer_released(void*, wl_buffer*);
     static void overlay_buffer_released(void*, wl_buffer*);
+    static void preferred_scale_changed(void*, wp_fractional_scale_v1*, u32 scale);
 
     Globals m_globals;
     wl_surface* m_surface { nullptr };
     wp_viewport* m_viewport { nullptr };
+    wp_fractional_scale_v1* m_fractional_scale { nullptr };
+    Optional<double> m_preferred_scale;
     wl_subsurface* m_subsurface { nullptr };
 
     QPointer<QWindow> m_parent;
